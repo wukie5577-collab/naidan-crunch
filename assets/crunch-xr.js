@@ -4254,5 +4254,5 @@ import {startRoom} from './spatial.js'
 let room
 Zu('space').onclick=()=>{
  if(room)return location.reload()
- room=startRoom({renderer:$u,scene:ed,toy:nd,shadow:Od,chips:Cd.mesh,audio:Xd,physics:$,reset:Vd,sync:tf,Camera:go,Group:rn,Vector:rd,Mesh:Ar,Plane:ba,Material:vr,Texture:Xr})
+ room=startRoom({Sphere:xa,Raycaster:Lo,scatter:g=>Cd.spawn(g),renderer:$u,scene:ed,toy:nd,shadow:Od,chips:Cd.mesh,audio:Xd,physics:$,reset:Vd,sync:tf,Camera:go,Group:rn,Vector:rd,Mesh:Ar,Plane:ba,Material:vr,Texture:Xr})
 }

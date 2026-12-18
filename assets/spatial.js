@@ -1,4 +1,7 @@
 export function startRoom({
+  Sphere,
+  Raycaster,
+  scatter,
   renderer,
   scene,
   toy,
@@ -162,7 +165,8 @@ export function startRoom({
   let waveIndex = 0,
     armed = true;
   let energy = 0;
-  function squeeze() {
+  function squeeze(hit) {
+    if (physics.mode.voice === "foam") physics.mode.threshold = 99;
     if (physics.grips.size) return;
     const grip = {
       p: new Vector(0.43, 0.12, 0.87),
@@ -172,12 +176,17 @@ export function startRoom({
       speed: 0,
       force: 0,
     };
+    if (hit) {
+      grip.p.copy(hit);
+      grip.n.copy(hit).normalize();
+    }
     physics.grips.set(1, grip);
-    physics.grips.set(-1, {
-      ...grip,
-      p: new Vector(-0.43, 0.12, 0.87),
-      n: new Vector(-0.42, 0, 0.91),
-    });
+    if (!hit)
+      physics.grips.set(-1, {
+        ...grip,
+        p: new Vector(-0.43, 0.12, 0.87),
+        n: new Vector(-0.42, 0, 0.91),
+      });
     physics.event("press", grip);
   }
   function release() {
@@ -244,6 +253,7 @@ export function startRoom({
     get("orbit").setAttribute("aria-pressed", String(auto));
   };
   window.onblur = () => {
+    if (xr.isPresenting) return;
     held = false;
     grab = null;
     release();
@@ -341,6 +351,188 @@ export function startRoom({
   let anchor = true,
     previous = "",
     trigger = null;
+  // Rounded glove with articulated proximal, middle and distal finger joints.
+  const ball = new Sphere(1, 14, 10);
+  function glove(hand, index) {
+    const palm = new Group();
+    hand.add(palm);
+    palm.visible = false;
+    const cream = toy.children[0].material.clone();
+    cream.onBeforeCompile = () => {};
+    cream.color.setHex(0xffefd7);
+    const cuff = cream.clone();
+    cuff.color.setHex(0xf47625);
+    function part(parent, material, x, y, z, w, h, d) {
+      const shape = new Mesh(ball, material);
+      shape.position.set(x, y, z);
+      shape.scale.set(w, h, d);
+      parent.add(shape);
+    }
+    part(palm, cream, 0, 0, 0, 0.048, 0.024, 0.056);
+    part(palm, cuff, 0, -0.002, 0.048, 0.044, 0.026, 0.023);
+    part(palm, cream, 0, -0.002, 0.065, 0.035, 0.021, 0.022);
+    const digits = [];
+    for (let i = 0; i < 5; i++) {
+      const thumb = i === 4;
+      let parent = palm;
+      const joints = [];
+      for (let j = 0; j < 3; j++) {
+        const joint = new Group();
+        parent.add(joint);
+        if (!j) {
+          joint.position.set(
+            thumb ? -0.035 : (i - 1.5) * 0.021,
+            thumb ? 0.008 : 0,
+            thumb ? 0.012 : -0.037 + Math.abs(i - 1) * 0.004,
+          );
+          joint.rotation.y = thumb ? 0.88 : (1.5 - i) * 0.085;
+        } else joint.position.z = -joints[j - 1].length;
+        const length = [0.035, 0.025, 0.02][j] * [1, 1.08, 1, 0.8, 0.88][i];
+        const width = (thumb ? 0.016 : 0.012) - 0.001 * j;
+        part(
+          joint,
+          cream,
+          0,
+          0,
+          -length * 0.5,
+          width,
+          width,
+          length * 0.5 + 0.006,
+        );
+        joints.push({ joint, length });
+        parent = joint;
+      }
+      digits.push(joints);
+    }
+    hand.addEventListener("connected", (e) => {
+      palm.scale.x = e.data.handedness === "left" ? -1 : 1;
+      palm.visible = true;
+    });
+    hand.addEventListener("disconnected", () => (palm.visible = false));
+    return (dt) => {
+      const holding = grab === hand,
+        pressing = trigger === hand;
+      palm.position.set(
+        0,
+        holding ? -0.068 : -0.035,
+        holding ? -0.091 : -0.015,
+      );
+      palm.rotation.z = palm.scale.x * 0.24;
+      for (let i = 0; i < 5; i++)
+        digits[i].forEach(({ joint }, j) => {
+          const flex =
+            i === 0
+              ? pressing
+                ? 1
+                : holding
+                  ? 0.6
+                  : 0.04
+              : i === 4
+                ? holding
+                  ? 0.91
+                  : 0.28
+                : holding
+                  ? 0.82
+                  : 0.48;
+          const goal = flex * [0.69, 1.08, 0.76][j];
+          joint.rotation.x +=
+            (goal - joint.rotation.x) * (1 - Math.exp(-dt * 20));
+        });
+    };
+  }
+  const ray = new Raycaster();
+  function contactPoint(hand) {
+    toy.updateWorldMatrix(true, true);
+    ray.ray.origin.setFromMatrixPosition(hand.matrixWorld);
+    ray.ray.direction.set(0, 0, -1).transformDirection(hand.matrixWorld);
+    const hit = ray
+      .intersectObjects(toy.children, false)
+      .find((h) => h.object.geometry.attributes.rest);
+    if (!hit) return null;
+    const { a, b, c } = hit.face,
+      weights = hit.barycoord,
+      rest = hit.object.geometry.attributes.rest;
+    const p = new Vector();
+    for (const [id, w] of [
+      [a, weights.x],
+      [b, weights.y],
+      [c, weights.z],
+    ])
+      p.addScaledVector(new Vector().fromBufferAttribute(rest, id), w);
+    return p;
+  }
+  const pads = new WeakMap();
+  function vibrate(hand, strength, duration) {
+    const pad = pads.get(hand);
+    if (!pad) return;
+    try {
+      const motor = pad.hapticActuators?.[0];
+      const request = motor?.pulse
+        ? motor.pulse(strength, duration)
+        : pad.vibrationActuator?.playEffect?.("dual-rumble", {
+            duration,
+            strongMagnitude: strength,
+            weakMagnitude: strength * 0.65,
+          });
+      request?.catch(() => {});
+    } catch {
+      /* Controllers may disconnect during an event. */
+    }
+  }
+  function pressToy(hand) {
+    const voice = physics.mode.voice;
+    const hit = contactPoint(hand);
+    squeeze(hit);
+    if (voice === "wafer" || voice === "brittle") {
+      for (const grip of physics.grips.values()) {
+        physics.rest.forEach((v, i) => {
+          const w = Math.max(0, 1 - v.distanceToSquared(grip.p) / 0.18);
+          physics.damage[i] = Math.min(
+            1,
+            physics.damage[i] + w * (trigger ? 0.86 : 0.5),
+          );
+        });
+        scatter(grip);
+      }
+    }
+    const strength = { brittle: 0.82, wafer: 0.62, mochi: 0.32, foam: 0.22 }[
+      voice
+    ];
+    vibrate(hand, strength, voice === "foam" ? 105 : 55);
+    if (audio.enabled && (voice === "wafer" || voice === "brittle")) {
+      layer(
+        voice,
+        0.018,
+        voice === "brittle" ? 0.21 : 0.175,
+        voice === "brittle" ? 1.14 : 0.86,
+      );
+    }
+  }
+  let compression = 0,
+    size = 0.29;
+  function pressure(dt) {
+    if ((grab || trigger) && !physics.grips.size) pressToy(trigger || grab);
+    const value = trigger ? pads.get(trigger)?.buttons?.[0]?.value || 1 : 0;
+    const target = trigger ? 0.55 + 0.45 * value : grab ? 0.36 : 0;
+    compression +=
+      (target - compression) *
+      (1 -
+        Math.exp(-dt * (target > compression ? 22 : 14 / physics.mode.rise)));
+    const depth = (compression * 0.19) / physics.mode.hard;
+    size +=
+      ((xr.isPresenting ? 0.089 : 0.29) - size) * (1 - Math.exp(-dt * 18));
+    root.scale.set(
+      size * (1 - depth),
+      size * (1 + depth * 0.46),
+      size * (1 + depth * 0.26),
+    );
+    if (grab || trigger) {
+      for (const [side, contact] of physics.grips) {
+        contact.time = Math.min(contact.time, 0.22 + 0.68 * target);
+        contact.drag.x = -side * target * 0.23;
+      }
+    }
+  }
   const controllers = [];
   function paint(hot) {
     const key = [hot, auto, audio.enabled, physics.mode.name].join();
@@ -355,7 +547,7 @@ export function startRoom({
     g.font = "bold 34px sans-serif";
     g.fillStyle = "white";
     g.fillText(
-      "GRIP  ·  Move toy       TRIGGER  ·  Squeeze or select",
+      "GRIP  ·  Hold & move       TRIGGER  ·  Squeeze or select",
       600,
       62,
     );
@@ -432,10 +624,15 @@ export function startRoom({
     cross.rotation.set(-Math.PI / 2, 0, 0);
     cross.rotateY(Math.PI / 2);
     hand.add(beam, cross);
-    controllers.push({ hand, beam });
+    controllers.push({ hand, beam, cross, animate: glove(hand, i) });
+    for (const action of ["connected", "squeezestart", "selectstart"])
+      hand.addEventListener(action, (event) => {
+        if (event.data?.gamepad) pads.set(hand, event.data.gamepad);
+      });
+    hand.addEventListener("disconnected", () => pads.delete(hand));
     hand.addEventListener("selectstart", () => {
       ctx.resume();
-      const hit = point(hand);
+      const hit = grab === hand ? -1 : point(hand);
       if (hit === 0) {
         nextMaterial();
         return;
@@ -465,13 +662,16 @@ export function startRoom({
       trigger = hand;
       held = true;
       release();
-      squeeze();
+      pressToy(hand);
     });
     function endPress() {
       if (trigger === hand) {
         held = false;
         trigger = null;
-        release();
+        vibrate(hand, 0.18, 29);
+        if (!grab) release();
+        else
+          audio.play("release", physics.grips.get(1), 1, physics.mode.voice, 0);
       }
     }
     hand.addEventListener("selectend", endPress);
@@ -481,13 +681,16 @@ export function startRoom({
       if (!held) release();
       ctx.resume();
       grab = hand;
-      audio.play("press", rub, 1, physics.mode.voice, 0);
+      pos.set(0, 0.027, -0.135).applyMatrix4(hand.matrixWorld);
+      root.lookAt(eye);
+      pressToy(hand);
     });
     for (const name of ["squeezeend", "disconnected"])
       hand.addEventListener(name, () => {
         if (grab === hand) {
           grab = null;
-          audio.play("release", rub, 1, physics.mode.voice, 0);
+          if (!trigger) release();
+          vibrate(hand, 0.2, 32);
         }
       });
   }
@@ -499,8 +702,8 @@ export function startRoom({
   const rub = { speed: 1.9, force: 0.78 };
   let crackAt = 0;
   function crackle() {
-    if (!grab || !audio.enabled || ctx.state !== "running") return;
-    const now = ctx.currentTime,
+    if (!grab && !trigger) return;
+    const now = performance.now() / 1000,
       voice = physics.mode.voice;
     // Reuse a single filtered noise contact. Small pressure variations are independent of velocity.
     rub.speed = 1.95 + 0.23 * Math.sin(now * 4.3) + 0.14 * Math.sin(now * 7.7);
@@ -508,13 +711,15 @@ export function startRoom({
     if (voice !== "wafer" && voice !== "brittle") return;
     const crisp = voice === "brittle";
     crackAt = Math.max(now, crackAt);
-    while (crackAt < now + 0.055) {
-      layer(
-        voice,
-        crackAt - now,
-        (crisp ? 0.105 : 0.082) * (0.52 + 0.65 * Math.random()),
-        (crisp ? 1.17 : 0.84) * (0.87 + 0.26 * Math.random()),
-      );
+    if (crackAt <= now) {
+      vibrate(trigger || grab, crisp ? 0.32 : 0.19, crisp ? 19 : 26);
+      if (audio.enabled)
+        layer(
+          voice,
+          crackAt - now,
+          (crisp ? 0.105 : 0.082) * (0.52 + 0.65 * Math.random()),
+          (crisp ? 1.17 : 0.84) * (0.87 + 0.26 * Math.random()),
+        );
       crackAt +=
         Math.random() < 0.3
           ? 0.045 + 0.045 * Math.random()
@@ -548,7 +753,7 @@ export function startRoom({
   function field(time) {
     hud.visible = xr.isPresenting;
     if (!hud.visible) return;
-    hud.position.set(-0.42, -0.295, -1.2).applyMatrix4(head);
+    hud.position.set(-0.42, 0.3, -1.2).applyMatrix4(head);
     hud.quaternion.setFromRotationMatrix(head);
     if (time - painted < 40 && time >= painted) return;
     painted = time;
@@ -612,11 +817,17 @@ export function startRoom({
   return (time) => {
     const dt = clamp((time - last) / 1000, 0, 0.05);
     last = time;
-    if (grab) pos.set(0, 0, -0.32).applyMatrix4(grab.matrixWorld);
+    for (const c of controllers) {
+      c.animate(dt);
+      c.beam.visible = c.cross.visible =
+        xr.isPresenting && grab !== c.hand && (point(c.hand) >= 0 || !grab);
+    }
+    if (grab) pos.set(0, 0.027, -0.135).applyMatrix4(grab.matrixWorld);
     if (auto) {
       angle += dt * 0.68;
       place();
     }
+    pressure(dt);
     crackle();
     if (auto && !held) {
       if (time >= nextBeat) {
@@ -653,7 +864,7 @@ export function startRoom({
     field(time);
     pulse.position.copy(pos);
     pulse.lookAt(eye);
-    pulse.scale.setScalar(0.92 + energy * 0.48);
+    pulse.scale.setScalar(((0.92 + energy * 0.48) * size) / 0.29);
     pulse.material.opacity = energy * 0.85;
     if (energy < 0.29) armed = true;
     if (energy > 0.34 && armed) {
@@ -667,7 +878,7 @@ export function startRoom({
       wave.visible = age < 1;
       if (wave.visible) {
         wave.lookAt(eye);
-        wave.scale.setScalar(0.91 + age * 2.7);
+        wave.scale.setScalar(((0.91 + age * 2.7) * size) / 0.29);
         wave.material.opacity = 0.55 * (1 - age);
       }
     }
