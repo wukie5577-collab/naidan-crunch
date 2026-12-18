@@ -483,6 +483,7 @@ export function startRoom({
     hand.addEventListener("squeezestart", () => {
       stop();
       if (!held) release();
+      ctx.resume();
       grab = hand;
     });
     for (const name of ["squeezeend", "disconnected"])
@@ -494,6 +495,117 @@ export function startRoom({
     eye = new Vector(),
     forward = new Vector(),
     up = new Vector();
+  // Schedule against the audio clock only. Hand motion affects position, never cadence.
+  let crackAt = 0,
+    flakeAt = 0;
+  function crackle() {
+    if (!grab || !audio.enabled || ctx.state !== "running") return;
+    const now = ctx.currentTime;
+    crackAt = Math.max(now, crackAt);
+    flakeAt = Math.max(now, flakeAt);
+    while (crackAt < now + 0.055) {
+      const offset = crackAt - now;
+      layer(
+        "wafer",
+        offset,
+        0.036 + 0.042 * Math.random(),
+        0.66 + 0.36 * Math.random(),
+      );
+      crackAt += 0.074 + 0.059 * Math.random();
+    }
+    while (flakeAt < now + 0.055) {
+      layer(
+        "brittle",
+        flakeAt - now,
+        0.045 + 0.085 * Math.random(),
+        0.82 + 0.53 * Math.random(),
+      );
+      flakeAt +=
+        Math.random() < 0.32
+          ? 0.04 + 0.045 * Math.random()
+          : 0.14 + 0.22 * Math.random();
+    }
+  }
+
+  // Stereo overlay in head coordinates, so a source behind the listener remains visible.
+  const meter = document.createElement("canvas");
+  meter.width = 600;
+  meter.height = 220;
+  const ink = meter.getContext("2d"),
+    display = new Texture(meter);
+  display.generateMipmaps = false;
+  display.minFilter = 1006;
+  const hud = new Mesh(
+    new Plane(0.36, 0.132),
+    new Material({
+      map: display,
+      transparent: true,
+      depthWrite: false,
+      depthTest: false,
+    }),
+  );
+  hud.renderOrder = 105;
+  hud.visible = false;
+  scene.add(hud);
+  const local = new Vector(),
+    inverse = head.clone();
+  let painted = -Infinity;
+  function field(time) {
+    hud.visible = xr.isPresenting;
+    if (!hud.visible) return;
+    hud.position.set(-0.42, -0.295, -1.2).applyMatrix4(head);
+    hud.quaternion.setFromRotationMatrix(head);
+    if (time - painted < 40 && time >= painted) return;
+    painted = time;
+    local.copy(pos).applyMatrix4(inverse.copy(head).invert());
+    const bearing = Math.atan2(local.x, -local.z);
+    const elevation = Math.atan2(local.y, Math.hypot(local.x, local.z));
+    ink.clearRect(0, 0, 600, 220);
+    ink.fillStyle = "rgba(48,24,12,.87)";
+    ink.beginPath();
+    ink.roundRect(0, 0, 600, 220, 44);
+    ink.fill();
+    ink.save();
+    ink.translate(112, 110);
+    ring(ink, 82, "#ffdfaa88", 4);
+    ring(ink, 46, "#ffdfaa55", 3);
+    ink.fillStyle = "white";
+    ink.beginPath();
+    ink.moveTo(0, -21);
+    ink.lineTo(14, 12);
+    ink.lineTo(-14, 12);
+    ink.fill();
+    ink.rotate(bearing);
+    ink.translate(0, -78);
+    ring(ink, 7, "#ffad41", 14);
+    ring(ink, 17 + 10 * energy, "#ffdc90", 3);
+    ink.restore();
+    ink.fillStyle = "#fff6de";
+    ink.font = "bold 33px sans-serif";
+    ink.fillText(
+      local.length().toFixed(2) +
+        " m    " +
+        Math.round((bearing * 180) / Math.PI) +
+        "°",
+      232,
+      54,
+    );
+    ink.font = "bold 25px sans-serif";
+    ink.fillText(
+      (local.z > 0 ? "BEHIND" : "FRONT") +
+        "    ELEV " +
+        Math.round((elevation * 180) / Math.PI) +
+        "°",
+      232,
+      95,
+    );
+    ink.fillStyle = "#ffae49";
+    for (let i = 0; i < 32; i++) {
+      const h = 4 + bins[Math.floor(1.21 ** i)] * 0.31;
+      ink.fillRect(232 + i * 10.6, 190 - h, 7, h);
+    }
+    display.needsUpdate = true;
+  }
   function send(node, key, v) {
     for (const axis of "XYZ")
       node[key + axis].setTargetAtTime(
@@ -510,6 +622,7 @@ export function startRoom({
       angle += dt * 0.68;
       place();
     }
+    crackle();
     if (auto && !held) {
       if (time >= nextBeat) {
         release();
@@ -542,6 +655,7 @@ export function startRoom({
     root.lookAt(eye);
     fft.getByteFrequencyData(bins);
     energy = Math.max(energy * Math.exp(-dt * 5), Math.max(...bins) / 255);
+    field(time);
     pulse.position.copy(pos);
     pulse.lookAt(eye);
     pulse.scale.setScalar(0.92 + energy * 0.48);
