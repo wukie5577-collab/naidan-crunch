@@ -26,7 +26,7 @@ export function startRoom({
     `
  <div id="scope">SOUND FIELD<canvas id="radar" width="360" height="360"></canvas><output id="measure"></output><canvas id="fft" width="360" height="76"></canvas></div>
  <div id="guide">Drag toy ↕ ↔ · Drag map for 360° · Wear headphones</div>
- <div id="desk"><label>Near<input type="range" min="0.6" max="4" step=".01" id="range" aria-label="Horizontal distance">Far</label>
+ <div id="desk"><label><button id="material"></button>Near<input type="range" min="0.6" max="4" step=".01" id="range" aria-label="Horizontal distance">Far</label>
  <div><button id="press">Squeeze</button><button id="orbit">Orbit</button><button id="home">Center</button><button id="vr" hidden>Enter VR</button></div></div>`,
   );
   audio.enabled = true;
@@ -57,25 +57,17 @@ export function startRoom({
     src.connect(gain).connect(audio.bus);
     src.start(start);
   }
-  audio.play = (event) => {
-    if (!audio.enabled) return;
-    if (event === "press") {
-      layer("felt", 0, 0.095, 0.64 + Math.random() * 0.25);
-      layer(
-        "brittle",
-        0.035 + Math.random() * 0.085,
-        0.15,
-        0.78 + Math.random() * 0.39,
-      );
-      layer(
-        "wafer",
-        0.15 + Math.random() * 0.16,
-        0.09,
-        0.65 + Math.random() * 0.35,
-      );
-    } else if (event === "release")
-      layer("soft", 0, 0.075, 0.65 + Math.random() * 0.25);
-  };
+  // Keep the original material engine for press, damage, release and friction.
+  function nextMaterial() {
+    const choices = Array.from(get("modes").children);
+    const current = choices.findIndex(
+      (button) => button.getAttribute("aria-pressed") === "true",
+    );
+    choices[(current + 1) % choices.length].click();
+    get("material").textContent = physics.mode.name;
+  }
+  get("material").textContent = physics.mode.name;
+  get("material").onclick = nextMaterial;
   fft.fftSize = 1024;
   const bins = new Uint8Array(fft.frequencyBinCount);
   const camera = new Camera(55, 1, 0.025, 50),
@@ -351,7 +343,7 @@ export function startRoom({
     trigger = null;
   const controllers = [];
   function paint(hot) {
-    const key = [hot, auto, audio.enabled].join();
+    const key = [hot, auto, audio.enabled, physics.mode.name].join();
     if (key === previous) return;
     previous = key;
     g.clearRect(0, 0, 1200, 240);
@@ -368,7 +360,7 @@ export function startRoom({
       62,
     );
     [
-      "Squeeze",
+      physics.mode.name,
       auto ? "Stop" : "Orbit",
       "Center",
       audio.enabled ? "Mute" : "Sound",
@@ -379,7 +371,7 @@ export function startRoom({
       g.roundRect(i * 232 + 28, 94, 216, 116, 32);
       g.fill();
       g.fillStyle = "#391a09";
-      g.fillText(label, i * 232 + 136, 164);
+      g.fillText(label, i * 232 + 136, 164, 196);
     });
     tex.needsUpdate = true;
   }
@@ -444,6 +436,10 @@ export function startRoom({
     hand.addEventListener("selectstart", () => {
       ctx.resume();
       const hit = point(hand);
+      if (hit === 0) {
+        nextMaterial();
+        return;
+      }
       if (hit === 1) {
         angle = Math.atan2(pos.x, -pos.z);
         radius = Math.hypot(pos.x, pos.z);
@@ -485,10 +481,14 @@ export function startRoom({
       if (!held) release();
       ctx.resume();
       grab = hand;
+      audio.play("press", rub, 1, physics.mode.voice, 0);
     });
     for (const name of ["squeezeend", "disconnected"])
       hand.addEventListener(name, () => {
-        if (grab === hand) grab = null;
+        if (grab === hand) {
+          grab = null;
+          audio.play("release", rub, 1, physics.mode.voice, 0);
+        }
       });
   }
   const head = camera.matrixWorld.clone(),
@@ -496,34 +496,29 @@ export function startRoom({
     forward = new Vector(),
     up = new Vector();
   // Schedule against the audio clock only. Hand motion affects position, never cadence.
-  let crackAt = 0,
-    flakeAt = 0;
+  const rub = { speed: 1.9, force: 0.78 };
+  let crackAt = 0;
   function crackle() {
     if (!grab || !audio.enabled || ctx.state !== "running") return;
-    const now = ctx.currentTime;
+    const now = ctx.currentTime,
+      voice = physics.mode.voice;
+    // Reuse a single filtered noise contact. Small pressure variations are independent of velocity.
+    rub.speed = 1.95 + 0.23 * Math.sin(now * 4.3) + 0.14 * Math.sin(now * 7.7);
+    audio.play("pull", rub, 1, voice, 0);
+    if (voice !== "wafer" && voice !== "brittle") return;
+    const crisp = voice === "brittle";
     crackAt = Math.max(now, crackAt);
-    flakeAt = Math.max(now, flakeAt);
     while (crackAt < now + 0.055) {
-      const offset = crackAt - now;
       layer(
-        "wafer",
-        offset,
-        0.036 + 0.042 * Math.random(),
-        0.66 + 0.36 * Math.random(),
+        voice,
+        crackAt - now,
+        (crisp ? 0.105 : 0.082) * (0.52 + 0.65 * Math.random()),
+        (crisp ? 1.17 : 0.84) * (0.87 + 0.26 * Math.random()),
       );
-      crackAt += 0.074 + 0.059 * Math.random();
-    }
-    while (flakeAt < now + 0.055) {
-      layer(
-        "brittle",
-        flakeAt - now,
-        0.045 + 0.085 * Math.random(),
-        0.82 + 0.53 * Math.random(),
-      );
-      flakeAt +=
-        Math.random() < 0.32
-          ? 0.04 + 0.045 * Math.random()
-          : 0.14 + 0.22 * Math.random();
+      crackAt +=
+        Math.random() < 0.3
+          ? 0.045 + 0.045 * Math.random()
+          : 0.125 + 0.19 * Math.random();
     }
   }
 

@@ -132,3 +132,11 @@
     margin: 0;
   }
 }
+#desk #material {
+  font-size: 13px;
+  min-height: 32px;
+  padding: 0 10px;
+}
+#desk input {
+  min-width: 40px;
+}
