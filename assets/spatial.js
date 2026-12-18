@@ -43,6 +43,39 @@ export function startRoom({
   });
   audio.master.disconnect();
   audio.master.connect(panner).connect(fft).connect(audio.output);
+  // Layer the toy's sampled textures, leaving the classic mode untouched.
+  function layer(kind, delay, level, rate) {
+    const src = ctx.createBufferSource(),
+      gain = ctx.createGain();
+    src.buffer = audio.texture(kind);
+    src.playbackRate.value = rate;
+    const start = ctx.currentTime + delay,
+      end = start + src.buffer.duration / rate;
+    gain.gain.setValueAtTime(0, start);
+    gain.gain.linearRampToValueAtTime(level, start + 0.009);
+    gain.gain.setTargetAtTime(0, end - 0.04, 0.009);
+    src.connect(gain).connect(audio.bus);
+    src.start(start);
+  }
+  audio.play = (event) => {
+    if (!audio.enabled) return;
+    if (event === "press") {
+      layer("felt", 0, 0.095, 0.64 + Math.random() * 0.25);
+      layer(
+        "brittle",
+        0.035 + Math.random() * 0.085,
+        0.15,
+        0.78 + Math.random() * 0.39,
+      );
+      layer(
+        "wafer",
+        0.15 + Math.random() * 0.16,
+        0.09,
+        0.65 + Math.random() * 0.35,
+      );
+    } else if (event === "release")
+      layer("soft", 0, 0.075, 0.65 + Math.random() * 0.25);
+  };
   fft.fftSize = 1024;
   const bins = new Uint8Array(fft.frequencyBinCount);
   const camera = new Camera(55, 1, 0.025, 50),
@@ -273,7 +306,8 @@ export function startRoom({
     try {
       const session = await navigator.xr.requestSession("immersive-vr");
       center();
-      radius = 0.95;
+      anchor = true;
+      radius = 1.15;
       place();
       renderer.setClearColor(0xffefd7, 1);
       await xr.setSession(session);
@@ -285,6 +319,8 @@ export function startRoom({
   };
   xr.addEventListener("sessionend", () => {
     renderer.setClearColor(0, 0);
+    trigger = null;
+    panel.visible = false;
     grab = null;
     held = false;
     camera.position.set(0, 0, 0);
@@ -292,27 +328,166 @@ export function startRoom({
     center();
     resize();
   });
+  // Render controls in the stereo scene. DOM overlays disappear in immersive VR.
+  const ui = document.createElement("canvas");
+  ui.width = 1200;
+  ui.height = 240;
+  const g = ui.getContext("2d"),
+    tex = new Texture(ui);
+  const panel = new Mesh(
+    new Plane(1.2, 0.24),
+    new Material({
+      map: tex,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    }),
+  );
+  panel.renderOrder = 100;
+  panel.visible = false;
+  scene.add(panel);
+  let anchor = true,
+    previous = "",
+    trigger = null;
+  const controllers = [];
+  function paint(hot) {
+    const key = [hot, auto, audio.enabled].join();
+    if (key === previous) return;
+    previous = key;
+    g.clearRect(0, 0, 1200, 240);
+    g.fillStyle = "#3b1c0c";
+    g.beginPath();
+    g.roundRect(0, 0, 1200, 240, 40);
+    g.fill();
+    g.textAlign = "center";
+    g.font = "bold 34px sans-serif";
+    g.fillStyle = "white";
+    g.fillText(
+      "GRIP  ·  Move toy       TRIGGER  ·  Squeeze or select",
+      600,
+      62,
+    );
+    [
+      "Squeeze",
+      auto ? "Stop" : "Orbit",
+      "Center",
+      audio.enabled ? "Mute" : "Sound",
+      "Exit VR",
+    ].forEach((label, i) => {
+      g.fillStyle = hot === i ? "#ff962e" : "#ffe6b4";
+      g.beginPath();
+      g.roundRect(i * 232 + 28, 94, 216, 116, 32);
+      g.fill();
+      g.fillStyle = "#391a09";
+      g.fillText(label, i * 232 + 136, 164);
+    });
+    tex.needsUpdate = true;
+  }
+  function point(hand) {
+    const origin = panel.worldToLocal(
+      new Vector().setFromMatrixPosition(hand.matrixWorld),
+    );
+    const dir = panel
+      .worldToLocal(new Vector(0, 0, -1).applyMatrix4(hand.matrixWorld))
+      .sub(origin);
+    const t = -origin.z / dir.z;
+    if (dir.z >= 0 || t <= 0 || t > 5) return -1;
+    origin.addScaledVector(dir, t);
+    if (origin.y < -0.09 || origin.y > 0.026 || Math.abs(origin.x) > 0.58)
+      return -1;
+    return Math.floor((origin.x + 0.58) / 0.232);
+  }
+  function updatePanel() {
+    panel.visible = xr.isPresenting;
+    if (!panel.visible) return;
+    if (anchor) {
+      panel.position
+        .copy(eye)
+        .addScaledVector(new Vector(forward.x, 0, forward.z).normalize(), 1.18);
+      panel.position.y -= 0.69;
+      panel.lookAt(eye);
+      anchor = false;
+    }
+    let hot = -1;
+    for (const { hand, beam } of controllers) {
+      if (!hand.visible) continue;
+      const hit = point(hand);
+      beam.material.color.setHex(hit >= 0 ? 0xff6500 : 0x853c15);
+      if (hit >= 0) hot = hit;
+    }
+    paint(hot);
+  }
   for (let i = 0; i < 2; i++) {
     const hand = xr.getController(i);
     scene.add(hand);
+    const beam = new Mesh(
+      new Plane(0.004, 2),
+      new Material({
+        color: 0x853c15,
+        side: 2,
+        transparent: true,
+        opacity: 0.8,
+        depthTest: false,
+        depthWrite: false,
+      }),
+    );
+    beam.rotation.x = -Math.PI / 2;
+    beam.position.z = -1;
+    beam.renderOrder = 101;
+    const cross = beam.clone();
+    cross.rotation.order = "YXZ";
+    cross.rotation.z = Math.PI / 2;
+    cross.rotation.set(-Math.PI / 2, 0, 0);
+    cross.rotateY(Math.PI / 2);
+    hand.add(beam, cross);
+    controllers.push({ hand, beam });
     hand.addEventListener("selectstart", () => {
+      ctx.resume();
+      const hit = point(hand);
+      if (hit === 1) {
+        angle = Math.atan2(pos.x, -pos.z);
+        radius = Math.hypot(pos.x, pos.z);
+        get("orbit").click();
+        return;
+      }
+      if (hit === 2) {
+        stop();
+        reset();
+        pos.copy(eye).addScaledVector(forward, 1.1);
+        anchor = true;
+        return;
+      }
+      if (hit === 3) {
+        get("audio").click();
+        return;
+      }
+      if (hit === 4) {
+        xr.getSession()?.end();
+        return;
+      }
+      if (trigger) return;
+      trigger = hand;
       held = true;
+      release();
       squeeze();
     });
-    hand.addEventListener("selectend", () => {
-      held = false;
-      release();
-    });
+    function endPress() {
+      if (trigger === hand) {
+        held = false;
+        trigger = null;
+        release();
+      }
+    }
+    hand.addEventListener("selectend", endPress);
+    hand.addEventListener("disconnected", endPress);
     hand.addEventListener("squeezestart", () => {
       stop();
+      if (!held) release();
       grab = hand;
     });
     for (const name of ["squeezeend", "disconnected"])
       hand.addEventListener(name, () => {
-        if (grab === hand) {
-          grab = null;
-          release();
-        }
+        if (grab === hand) grab = null;
       });
   }
   const head = camera.matrixWorld.clone(),
@@ -335,12 +510,12 @@ export function startRoom({
       angle += dt * 0.68;
       place();
     }
-    if ((auto || grab || xr.isPresenting) && !held) {
+    if (auto && !held) {
       if (time >= nextBeat) {
         release();
         squeeze();
-        nextBeat = time + (xr.isPresenting && !grab ? 1150 : 690);
-      } else if (time > nextBeat - 370) release();
+        nextBeat = time + 920 + Math.random() * 1100;
+      } else if (time > nextBeat - 550) release();
     }
     // The viewer pose is the head center in the same local space as the toy.
     // Keep the last valid pose while tracking is unavailable.
@@ -363,6 +538,7 @@ export function startRoom({
       send(ctx.listener, "up", up);
       send(panner, "position", pos);
     }
+    updatePanel();
     root.lookAt(eye);
     fft.getByteFrequencyData(bins);
     energy = Math.max(energy * Math.exp(-dt * 5), Math.max(...bins) / 255);
